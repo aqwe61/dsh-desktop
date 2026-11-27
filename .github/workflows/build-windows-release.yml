@@ -83,6 +83,11 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      # build + Windows package preflight generate the compiled lib/ tree that
+      # electron-builder archives. Skipping this leaves dist/ without an installer.
+      - name: Build application and run Windows package preflight
+        run: yarn workspace ${{ env.DSH_WINDOWS_WORKSPACE }} check:win-package:platform
+
       - name: Build Windows installer
         shell: pwsh
         env:
@@ -95,8 +100,16 @@ jobs:
         id: artifact
         shell: pwsh
         run: |
-          $exe = Get-ChildItem -LiteralPath '${{ env.DSH_WINDOWS_WORKSPACE }}/dist' -Filter '*-x64-Setup.exe' -File | Select-Object -First 1
-          if (-not $exe) { throw 'Windows installer (x64 Setup.exe) not found' }
+          $dir = '${{ env.DSH_WINDOWS_WORKSPACE }}/dist'
+          Write-Host 'dist/ contents:'
+          if (Test-Path -LiteralPath $dir) {
+            Get-ChildItem -LiteralPath $dir -Recurse -File | ForEach-Object { Write-Host $_.FullName }
+          } else {
+            Write-Host 'dist directory does not exist'
+          }
+          $exe = Get-ChildItem -LiteralPath $dir -Recurse -File -Filter '*.exe' -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match 'Setup' } | Select-Object -First 1
+          if (-not $exe) { throw 'Windows installer (Setup .exe) not found' }
           $hash = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           "path=$($exe.FullName)" >> $env:GITHUB_OUTPUT
           "name=$($exe.Name)" >> $env:GITHUB_OUTPUT

@@ -1,0 +1,122 @@
+name: Build Windows Installer
+
+# Build the unsigned Windows NSIS installer on a native Windows runner and publish
+# it as a GitHub Release asset so it can be downloaded without repo credentials.
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-installer-release
+  cancel-in-progress: false
+
+env:
+  DSH_TELEMETRY_DISABLED: '1'
+  DSH_WINDOWS_WORKSPACE: dsh-plugin-desktop-beta
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout with pinned upstream submodule
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: 24.22.3
+          architecture: x64
+
+      - name: Enable Corepack
+        run: corepack enable
+
+      - name: Resolve the upstream toolchain
+        run: yarn upstream:version
+
+      - name: Resolve Yarn cache folder
+        id: yarn-cache-dir
+        run: echo "dir=$(yarn config get cacheFolder)" >> "$env:GITHUB_OUTPUT"
+
+      - name: Restore Yarn cache
+        id: yarn-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.yarn-cache-dir.outputs.dir }}
+          key: yarn-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('yarn.lock', '.yarnrc.yml') }}
+          restore-keys: |
+            yarn-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install packaging workspaces
+        run: yarn workspaces focus dsh-plugin-desktop-beta dsh-plugin-desktop dsh-community-market
+
+      - name: Resolve packaging cache inputs
+        id: packaging-inputs
+        shell: pwsh
+        run: |
+          $m = Get-Content -Raw '${{ env.DSH_WINDOWS_WORKSPACE }}/package.json' | ConvertFrom-Json
+          $versions = "$($m.version)-electron$($m.devDependencies.electron)-builder$($m.devDependencies.'electron-builder')-pnpm$($m.dependencies.pnpm)"
+          "versions=$versions" >> $env:GITHUB_OUTPUT
+
+      - name: Restore Electron and runtime downloads
+        id: packaging-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ env.DSH_WINDOWS_WORKSPACE }}/.desktop-build/downloads
+            ${{ env.DSH_WINDOWS_WORKSPACE }}/.desktop-build/runtime
+            ~/AppData/Local/electron/Cache
+            ~/AppData/Local/electron-builder/Cache
+          key: packaging-${{ runner.os }}-${{ runner.arch }}-${{ steps.packaging-inputs.outputs.versions }}
+          restore-keys: |
+            packaging-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Install .NET 10 for the Windows Computer Use helper
+        uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Build Windows installer
+        shell: pwsh
+        env:
+          DSH_PACKAGE_CHECK_ALREADY_RAN: '1'
+          DSH_WINDOWS_PACKAGE_COMPRESSION: normal
+          DSH_DESKTOP_PACKAGING_RUN_DIR: ${{ runner.temp }}
+        run: yarn workspace ${{ env.DSH_WINDOWS_WORKSPACE }} dist:win
+
+      - name: Locate installer and compute checksum
+        id: artifact
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -LiteralPath '${{ env.DSH_WINDOWS_WORKSPACE }}/dist' -Filter '*-x64-Setup.exe' -File | Select-Object -First 1
+          if (-not $exe) { throw 'Windows installer (x64 Setup.exe) not found' }
+          $hash = (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          "path=$($exe.FullName)" >> $env:GITHUB_OUTPUT
+          "name=$($exe.Name)" >> $env:GITHUB_OUTPUT
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+
+      - name: Publish installer as a Release asset
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "windows-installer-$($env:GITHUB_RUN_NUMBER)"
+          $notes = @"
+          Unsigned Windows x64 NSIS installer built by GitHub Actions.
+
+          - Channel: beta (`${{ env.DSH_WINDOWS_WORKSPACE }}`)
+          - Source commit: ${{ github.sha }}
+          - File: ${{ steps.artifact.outputs.name }}
+          - SHA256: ${{ steps.artifact.outputs.sha256 }}
+          "@
+          gh release create $tag '${{ steps.artifact.outputs.path }}' `
+            --repo '${{ github.repository }}' `
+            --title 'DSH Desktop Windows Installer (beta x64)' `
+            --notes $notes
